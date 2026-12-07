@@ -41,15 +41,12 @@ async fn fresh_and_cached_images_have_matching_content_types() {
         .expect("a free cache directory for the test");
     let height = 2;
     let cache_path = cache.0.join(height.to_string());
+    let usage = web::Data::new(UsageMetrics::default());
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(1u32))
             .app_data(web::Data::new(RateLimitingMiddleware::new()))
-            .app_data(web::Data::new(GoogleAnalytics {
-                client: reqwest::Client::new(),
-                measurement_id: String::new(),
-                api_secret: None,
-            }))
+            .app_data(usage.clone())
             .service(resize_image),
     )
     .await;
@@ -87,14 +84,14 @@ async fn fresh_and_cached_images_have_matching_content_types() {
             fresh_body = Some(body);
         }
     }
+    let counts = usage.render();
+    assert!(counts.contains("placedog_image_requests_total{cache=\"hit\"} 1\n"));
+    assert!(counts.contains("placedog_image_requests_total{cache=\"miss\"} 1\n"));
+    assert!(counts.contains("placedog_image_requests_by_referer_total{referer=\"direct\"} 2\n"));
 }
 
-fn test_ga() -> GoogleAnalytics {
-    GoogleAnalytics {
-        client: reqwest::Client::new(),
-        measurement_id: String::new(),
-        api_secret: None,
-    }
+fn test_usage() -> UsageMetrics {
+    UsageMetrics::default()
 }
 
 fn info_for(req: test::TestRequest) -> RequestLogInfo {
@@ -107,7 +104,7 @@ macro_rules! resize_app {
             App::new()
                 .app_data(web::Data::new($count as u32))
                 .app_data(web::Data::new($limiter))
-                .app_data(web::Data::new(test_ga()))
+                .app_data(web::Data::new(test_usage()))
                 .service(resize_image),
         )
         .await
@@ -292,41 +289,85 @@ async fn logging_functions_accept_fully_populated_request() {
 }
 
 #[actix_web::test]
-async fn analytics_without_secret_returns_early() {
-    let info = info_for(test::TestRequest::default());
-    test_ga().track_image_request(&info, 1, 1, false, 1.0).await;
+async fn usage_counts_cache_results_time_and_referers() {
+    let usage = UsageMetrics::default();
+    usage.record(Some("example.com"), true, Duration::from_millis(250));
+    usage.record(Some("example.com"), false, Duration::from_millis(750));
+    usage.record(None, false, Duration::ZERO);
+    let text = usage.render();
+    assert!(text.contains("placedog_image_requests_total{cache=\"hit\"} 1\n"));
+    assert!(text.contains("placedog_image_requests_total{cache=\"miss\"} 2\n"));
+    assert!(text.contains("placedog_image_serving_seconds_total 1\n"));
+    assert!(text.contains("placedog_image_requests_by_referer_total{referer=\"example.com\"} 2\n"));
+    assert!(text.contains("placedog_image_requests_by_referer_total{referer=\"direct\"} 1\n"));
 }
 
 #[actix_web::test]
-async fn analytics_with_secret_dispatches_event_to_google() {
-    use tokio::io::AsyncReadExt;
-    // A local proxy catches the request, so nothing leaves the machine.
-    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
-    let ga = GoogleAnalytics {
-        client: reqwest::Client::builder()
-            .proxy(reqwest::Proxy::all(proxy_url).unwrap())
-            .build()
-            .unwrap(),
-        measurement_id: "test".to_string(),
-        api_secret: Some("secret".to_string()),
-    };
-    let info = info_for(test::TestRequest::default());
-    ga.track_image_request(&info, 1, 1, true, 1.0).await;
+async fn usage_folds_referers_past_the_cap_into_other() {
+    let usage = UsageMetrics::default();
+    for i in 0..MAX_REFERER_DOMAINS {
+        usage.record(Some(&format!("site{i}.example")), false, Duration::ZERO);
+    }
+    usage.record(Some("late.example"), false, Duration::ZERO);
+    usage.record(Some("site0.example"), false, Duration::ZERO);
+    let text = usage.render();
+    assert!(!text.contains("late.example"));
+    assert!(text.contains("{referer=\"other\"} 1\n"));
+    assert!(text.contains("{referer=\"site0.example\"} 2\n"));
+}
 
-    let (mut conn, _) = tokio::time::timeout(Duration::from_secs(5), proxy.accept())
-        .await
-        .expect("analytics request reached the proxy")
+#[actix_web::test]
+async fn usage_escapes_quotes_and_backslashes_in_labels() {
+    let usage = UsageMetrics::default();
+    usage.record(Some("a\"b\\c"), false, Duration::ZERO);
+    assert!(usage.render().contains("{referer=\"a\\\"b\\\\c\"} 1\n"));
+}
+
+#[actix_web::test]
+async fn metrics_endpoint_serves_prometheus_text() {
+    let usage = web::Data::new(UsageMetrics::default());
+    usage.record(None, true, Duration::ZERO);
+    let app = test::init_service(App::new().app_data(usage).service(serve_metrics)).await;
+    let response =
+        test::call_service(&app, test::TestRequest::get().uri("/metrics").to_request()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain"));
+    let body = test::read_body(response).await;
+    assert!(
+        String::from_utf8_lossy(&body).contains("placedog_image_requests_total{cache=\"hit\"} 1")
+    );
+}
+
+#[actix_web::test]
+async fn content_security_policy_allows_no_third_party_or_inline_script() {
+    let app = test::init_service(
+        App::new()
+            .wrap(security_headers())
+            .route("/", web::get().to(|| async { HttpResponse::Ok().finish() })),
+    )
+    .await;
+    let response = test::call_service(&app, test::TestRequest::get().uri("/").to_request()).await;
+    let csp = response
+        .headers()
+        .get("Content-Security-Policy")
+        .unwrap()
+        .to_str()
         .unwrap();
-    let mut buf = [0u8; 256];
-    let n = conn.read(&mut buf).await.unwrap();
-    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("CONNECT www.google-analytics.com:443"));
+    assert!(csp.contains("script-src 'self';"));
+    assert!(!csp.contains("unsafe-inline"));
+    assert!(!csp.contains("google"));
 }
 
 #[actix_web::test]
-async fn md5_hash_is_deterministic_and_input_sensitive() {
-    assert_eq!(md5_hash("1.2.3.4"), md5_hash("1.2.3.4"));
-    assert_ne!(md5_hash("1.2.3.4"), md5_hash("1.2.3.5"));
+async fn index_page_loads_no_third_party_script() {
+    let html = fs::read_to_string("static/index.html").unwrap();
+    assert!(!html.contains("<script"));
 }
 
 #[actix_web::test]
@@ -356,7 +397,7 @@ async fn configured_app_serves_routes_with_security_headers() {
                     u32::MAX,
                     web::Data::new(SystemMonitor::new()),
                     web::Data::new(RateLimitingMiddleware::new()),
-                    web::Data::new(test_ga()),
+                    web::Data::new(test_usage()),
                 )
             })
             .wrap(security_headers()),

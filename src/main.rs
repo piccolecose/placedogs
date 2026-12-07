@@ -12,8 +12,10 @@ use actix_web::{
 use bytes::Bytes;
 use chrono::Utc;
 use governor::{Quota, RateLimiter};
+use std::collections::HashMap;
 use std::fs;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -26,82 +28,79 @@ use url::Url;
 const REQUESTS_PER_SECOND: u32 = 100;
 const MEMORY_THRESHOLD_PERCENT: f32 = 90.0; // Memory usage threshold
 
-// Google Analytics configuration
-const GA_MEASUREMENT_ID: &str = "G-W347P2XQR3";
+// Usage counts for Prometheus. They are served on METRICS_ADDR, a separate
+// port, because the public Cloudflare tunnel forwards only to the main one.
+const METRICS_ADDR: &str = "0.0.0.0:9033";
+// Referring domains are labels, so cap them to keep the series count bounded.
+const MAX_REFERER_DOMAINS: usize = 100;
 
-// Google Analytics Measurement Protocol client
-struct GoogleAnalytics {
-    client: reqwest::Client,
-    measurement_id: String,
-    api_secret: Option<String>,
+#[derive(Default)]
+struct UsageMetrics {
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    serving_microseconds: AtomicU64,
+    referers: std::sync::Mutex<HashMap<String, u64>>,
 }
 
-impl GoogleAnalytics {
-    fn new() -> Self {
-        let api_secret = std::env::var("GA_API_SECRET").ok();
-        if api_secret.is_none() {
-            log::warn!("GA_API_SECRET not set - server-side analytics will be disabled");
-        }
-        GoogleAnalytics {
-            client: reqwest::Client::new(),
-            measurement_id: GA_MEASUREMENT_ID.to_string(),
-            api_secret,
-        }
-    }
-
-    async fn track_image_request(
-        &self,
-        request_info: &RequestLogInfo,
-        width: u32,
-        height: u32,
-        cached: bool,
-        processing_time_ms: f64,
-    ) {
-        let api_secret = match &self.api_secret {
-            Some(secret) => secret,
-            None => return,
+impl UsageMetrics {
+    fn record(&self, referer_domain: Option<&str>, cached: bool, elapsed: Duration) {
+        let counter = if cached {
+            &self.cache_hits
+        } else {
+            &self.cache_misses
         };
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.serving_microseconds
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
 
-        // Generate a client ID based on IP (hashed for privacy)
-        let client_id = format!("{:x}", md5_hash(&request_info.ip));
+        let mut referers = self.referers.lock().unwrap();
+        let domain = referer_domain.unwrap_or("direct");
+        let key = if referers.contains_key(domain) || referers.len() < MAX_REFERER_DOMAINS {
+            domain
+        } else {
+            "other"
+        };
+        *referers.entry(key.to_string()).or_insert(0) += 1;
+    }
 
-        let payload = serde_json::json!({
-            "client_id": client_id,
-            "events": [{
-                "name": "image_request",
-                "params": {
-                    "width": width,
-                    "height": height,
-                    "cached": cached,
-                    "processing_time_ms": processing_time_ms,
-                    "referer_domain": request_info.referer_domain.as_deref().unwrap_or("direct"),
-                    "user_agent": &request_info.user_agent,
-                    "engagement_time_msec": 1
-                }
-            }]
-        });
-
-        let url = format!(
-            "https://www.google-analytics.com/mp/collect?measurement_id={}&api_secret={}",
-            self.measurement_id, api_secret
+    // Prometheus text exposition format.
+    fn render(&self) -> String {
+        let mut out = String::from(
+            "# HELP placedog_image_requests_total Images served, by whether the resized image came from the cache.\n\
+             # TYPE placedog_image_requests_total counter\n",
         );
-
-        let client = self.client.clone();
-        tokio::spawn(async move {
-            if let Err(e) = client.post(&url).json(&payload).send().await {
-                log::debug!("Failed to send GA event: {}", e);
-            }
-        });
+        out += &format!(
+            "placedog_image_requests_total{{cache=\"hit\"}} {}\n\
+             placedog_image_requests_total{{cache=\"miss\"}} {}\n",
+            self.cache_hits.load(Ordering::Relaxed),
+            self.cache_misses.load(Ordering::Relaxed)
+        );
+        out += &format!(
+            "# HELP placedog_image_serving_seconds_total Time spent serving images.\n\
+             # TYPE placedog_image_serving_seconds_total counter\n\
+             placedog_image_serving_seconds_total {}\n",
+            self.serving_microseconds.load(Ordering::Relaxed) as f64 / 1e6
+        );
+        out += "# HELP placedog_image_requests_by_referer_total Images served, by referring domain (\"direct\" when none, \"other\" past the first 100 domains).\n\
+                # TYPE placedog_image_requests_by_referer_total counter\n";
+        let referers = self.referers.lock().unwrap();
+        let mut domains: Vec<_> = referers.iter().collect();
+        domains.sort();
+        for (domain, count) in domains {
+            let label = domain.replace('\\', "\\\\").replace('"', "\\\"");
+            out += &format!(
+                "placedog_image_requests_by_referer_total{{referer=\"{label}\"}} {count}\n"
+            );
+        }
+        out
     }
 }
 
-// Simple hash function for client ID generation
-fn md5_hash(input: &str) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    input.hash(&mut hasher);
-    hasher.finish()
+#[get("/metrics")]
+async fn serve_metrics(usage: web::Data<UsageMetrics>) -> impl Responder {
+    HttpResponse::Ok()
+        .content_type("text/plain; version=0.0.4")
+        .body(usage.render())
 }
 
 // Enhanced request logging structure
@@ -272,14 +271,10 @@ fn security_headers() -> DefaultHeaders {
         .add(("X-Content-Type-Options", "nosniff"))
         .add(("X-Frame-Options", "DENY"))
         .add(("Referrer-Policy", "strict-origin-when-cross-origin"))
-        // 'unsafe-inline' for the gtag snippet in static/index.html.
-        // ponytail: inline script over a nonce/hash, revisit if a stricter
-        // CSP is ever required.
         .add((
             "Content-Security-Policy",
             "default-src 'self'; frame-ancestors 'none'; \
-             script-src 'self' 'unsafe-inline' https://www.googletagmanager.com; \
-             connect-src 'self' https://www.google-analytics.com; \
+             script-src 'self'; connect-src 'self'; \
              img-src 'self'; style-src 'self'",
         ))
 }
@@ -349,7 +344,7 @@ async fn resize_image(
     path: web::Path<(u32, u32)>,
     image_count: web::Data<u32>,
     rate_limiter: web::Data<RateLimitingMiddleware>,
-    ga: web::Data<GoogleAnalytics>,
+    usage: web::Data<UsageMetrics>,
 ) -> impl Responder {
     let request_log_info = RequestLogInfo::from_request(&req);
     request_log_info.log_request("Initial request");
@@ -397,9 +392,7 @@ async fn resize_image(
         let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
         request_log_info.log_request(&format!("Serving cached image (took {:.2}ms)", elapsed_ms));
 
-        // Track with Google Analytics
-        ga.track_image_request(&request_log_info, width, height, true, elapsed_ms)
-            .await;
+        usage.record(request_log_info.referer_domain.as_deref(), true, elapsed);
 
         return HttpResponse::Ok()
             .content_type("image/png")
@@ -448,9 +441,7 @@ async fn resize_image(
                         elapsed_ms
                     ));
 
-                    // Track with Google Analytics
-                    ga.track_image_request(&request_log_info, width, height, false, elapsed_ms)
-                        .await;
+                    usage.record(request_log_info.referer_domain.as_deref(), false, elapsed);
 
                     HttpResponse::Ok()
                         .content_type("image/png")
@@ -517,12 +508,12 @@ fn configure_app(
     image_count: u32,
     system_monitor: web::Data<SystemMonitor>,
     rate_limiter: web::Data<RateLimitingMiddleware>,
-    google_analytics: web::Data<GoogleAnalytics>,
+    usage: web::Data<UsageMetrics>,
 ) {
     cfg.app_data(web::Data::new(image_count))
         .app_data(system_monitor)
         .app_data(rate_limiter)
-        .app_data(google_analytics)
+        .app_data(usage)
         .service(resize_image)
         .service(health_check)
         .service(Files::new("/", "./static").index_file("index.html"));
@@ -542,7 +533,7 @@ async fn main() -> std::io::Result<()> {
     let addr = "0.0.0.0:8033";
     let system_monitor = web::Data::new(SystemMonitor::new());
     let rate_limiter = web::Data::new(RateLimitingMiddleware::new());
-    let google_analytics = web::Data::new(GoogleAnalytics::new());
+    let usage = web::Data::new(UsageMetrics::default());
 
     let image_count = count_images("./images");
 
@@ -552,19 +543,29 @@ async fn main() -> std::io::Result<()> {
     log::info!("  - GET /{{width}}/{{height}} - Resize images dynamically");
     log::info!("  - GET /health - Health check endpoint");
     log::info!("  - GET /* - Serve static files from ./static");
+    log::info!("Serving usage metrics at http://{}/metrics", METRICS_ADDR);
 
-    HttpServer::new(move || {
-        let (monitor, limiter, analytics) = (
+    let app_usage = usage.clone();
+    let site = HttpServer::new(move || {
+        let (monitor, limiter, usage) = (
             system_monitor.clone(),
             rate_limiter.clone(),
-            google_analytics.clone(),
+            app_usage.clone(),
         );
         App::new()
-            .configure(move |cfg| configure_app(cfg, image_count, monitor, limiter, analytics))
+            .configure(move |cfg| configure_app(cfg, image_count, monitor, limiter, usage))
             .wrap(Logger::default()) // Wrap the app with the logger middleware
             .wrap(security_headers())
     })
     .bind(addr)?
-    .run()
-    .await
+    .run();
+
+    let metrics_server =
+        HttpServer::new(move || App::new().app_data(usage.clone()).service(serve_metrics))
+            .workers(1)
+            .bind(METRICS_ADDR)?
+            .run();
+
+    futures::future::try_join(site, metrics_server).await?;
+    Ok(())
 }
