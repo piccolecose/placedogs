@@ -415,3 +415,34 @@ async fn configured_app_serves_routes_with_security_headers() {
     let missing = test::call_service(&app, test::TestRequest::get().uri("/5/5").to_request()).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
+
+#[actix_web::test]
+async fn store_cached_stops_at_the_byte_cap() {
+    let dir = std::env::temp_dir().join(format!("placedog-cap-{}", rand::random::<u64>()));
+    fs::create_dir_all(&dir).unwrap();
+    let used = AtomicU64::new(0);
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    assert!(store_cached(a.to_str().unwrap(), &[1; 6], &used, 10)
+        .await
+        .unwrap());
+    assert!(!store_cached(b.to_str().unwrap(), &[2; 6], &used, 10)
+        .await
+        .unwrap());
+    assert!(!b.exists());
+    assert_eq!(used.load(Ordering::Relaxed), 6);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[actix_web::test]
+async fn store_cached_leaves_only_the_finished_file() {
+    let dir = std::env::temp_dir().join(format!("placedog-tmp-{}", rand::random::<u64>()));
+    fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("300");
+    let used = AtomicU64::new(0);
+    store_cached(target.to_str().unwrap(), b"png", &used, 10)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"png");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_dir_all(&dir).unwrap();
+}
