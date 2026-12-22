@@ -153,7 +153,7 @@ struct SystemMonitor {
 impl SystemMonitor {
     fn new() -> Self {
         SystemMonitor {
-            sys: Mutex::new(System::new_all()),
+            sys: Mutex::new(System::new_all().expect("system information is available")),
             last_update: Mutex::new(std::time::Instant::now()),
         }
     }
@@ -179,7 +179,7 @@ impl SystemMonitor {
                 "memory_usage_percent": memory_usage_percent,
                 "total_memory_kb": total_memory,
                 "used_memory_kb": used_memory,
-                "cpu_usage_percent": sys.global_cpu_info().cpu_usage(),
+                "cpu_usage_percent": sys.global_cpu_usage(),
             }
         })
     }
