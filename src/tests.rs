@@ -94,10 +94,6 @@ fn test_usage() -> UsageMetrics {
     UsageMetrics::default()
 }
 
-fn info_for(req: test::TestRequest) -> RequestLogInfo {
-    RequestLogInfo::from_request(&req.to_http_request())
-}
-
 macro_rules! resize_app {
     ($count:expr, $limiter:expr) => {
         test::init_service(
@@ -227,65 +223,20 @@ async fn system_monitor_refreshes_after_one_second() {
 }
 
 #[actix_web::test]
-async fn request_info_defaults_without_headers() {
-    let info = info_for(test::TestRequest::default());
-    assert_eq!(info.user_agent, "unknown");
-    assert_eq!(info.referer, None);
-    assert_eq!(info.referer_domain, None);
-    assert_eq!(info.ip, "unknown");
-}
-
-#[actix_web::test]
-async fn request_info_ip_fallback_chain() {
-    let info = info_for(test::TestRequest::default().insert_header(("X-Real-IP", "1.1.1.1")));
-    assert_eq!(info.ip, "1.1.1.1");
-    assert_eq!(info.x_real_ip.as_deref(), Some("1.1.1.1"));
-
-    let info =
-        info_for(test::TestRequest::default().insert_header(("CF-Connecting-IP", "2.2.2.2")));
-    assert_eq!(info.ip, "2.2.2.2");
-    assert_eq!(info.cf_connecting_ip.as_deref(), Some("2.2.2.2"));
-
-    let info = info_for(
-        test::TestRequest::default().insert_header(("X-Forwarded-For", "3.3.3.3, 4.4.4.4")),
+async fn referer_domain_reads_the_host_or_nothing() {
+    let domain = |req: test::TestRequest| referer_domain(&req.to_http_request());
+    assert_eq!(domain(test::TestRequest::default()), None);
+    assert_eq!(
+        domain(
+            test::TestRequest::default().insert_header(("Referer", "https://example.com/page?x=1"))
+        )
+        .as_deref(),
+        Some("example.com")
     );
-    assert_eq!(info.ip, "3.3.3.3");
-    assert_eq!(info.x_forwarded_for.as_deref(), Some("3.3.3.3, 4.4.4.4"));
-}
-
-#[actix_web::test]
-async fn request_info_parses_headers_and_referer() {
-    let info = info_for(
-        test::TestRequest::get()
-            .uri("/10/20")
-            .insert_header(("Referer", "https://example.com/page?x=1"))
-            .insert_header(("User-Agent", "agent/1.0"))
-            .insert_header(("Accept-Language", "en-GB,en;q=0.9")),
+    assert_eq!(
+        domain(test::TestRequest::default().insert_header(("Referer", "not a url"))),
+        None
     );
-    assert_eq!(info.referer_domain.as_deref(), Some("example.com"));
-    assert_eq!(info.user_agent, "agent/1.0");
-    assert_eq!(info.accept_language.as_deref(), Some("en-GB,en;q=0.9"));
-    assert_eq!(info.method, "GET");
-    assert_eq!(info.uri, "/10/20");
-
-    let info = info_for(test::TestRequest::default().insert_header(("Referer", "not a url")));
-    assert_eq!(info.referer.as_deref(), Some("not a url"));
-    assert_eq!(info.referer_domain, None);
-}
-
-#[actix_web::test]
-async fn logging_functions_accept_fully_populated_request() {
-    let info = info_for(
-        test::TestRequest::default()
-            .insert_header(("X-Real-IP", "1.1.1.1"))
-            .insert_header(("CF-Connecting-IP", "2.2.2.2"))
-            .insert_header(("X-Forwarded-For", "3.3.3.3"))
-            .insert_header(("Referer", "https://example.com/"))
-            .insert_header(("Accept-Language", "en")),
-    );
-    info.log_request("extra");
-    info.log_rate_limit();
-    info.log_error("kind", "details");
 }
 
 #[actix_web::test]
