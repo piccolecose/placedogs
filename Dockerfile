@@ -27,7 +27,7 @@ RUN mkdir ./.cache
 RUN chmod +rx /usr/local/bin/placedog && \
     chmod -R +r ./images && \
     chmod -R +r ./static && \
-    chmod -R 777 ./.cache
+    chmod -R 755 ./.cache
 
 RUN useradd -m -u 1000 placedog
 RUN chown -R placedog:placedog ./.cache
