@@ -26,6 +26,8 @@ use url::Url;
 
 // Rate limiter configuration
 const REQUESTS_PER_SECOND: u32 = 100;
+// A 3000x3000 resize holds tens of megabytes; this bounds concurrent resizes.
+const MAX_CONCURRENT_RESIZES: usize = 4;
 const MEMORY_THRESHOLD_PERCENT: f32 = 90.0; // Memory usage threshold
 
 // Usage counts for Prometheus. They are served on METRICS_ADDR, a separate
@@ -192,6 +194,7 @@ async fn resize_image(
     image_count: web::Data<u32>,
     rate_limiter: web::Data<RateLimitingMiddleware>,
     usage: web::Data<UsageMetrics>,
+    resize_permits: web::Data<tokio::sync::Semaphore>,
 ) -> impl Responder {
     let referer_domain = referer_domain(&req);
 
@@ -239,7 +242,9 @@ async fn resize_image(
     // Read and process the image
     match tokio_fs::read(&image_path).await {
         Ok(image_data) => {
-            // Resize on the blocking thread pool
+            let Ok(_permit) = resize_permits.acquire().await else {
+                return HttpResponse::InternalServerError().body("Failed to process image");
+            };
             match web::block(move || {
                 let img = image::load_from_memory(&image_data)
                     .map_err(|e| format!("Failed to load image: {}", e))?;
@@ -384,8 +389,10 @@ fn configure_app(
     system_monitor: web::Data<SystemMonitor>,
     rate_limiter: web::Data<RateLimitingMiddleware>,
     usage: web::Data<UsageMetrics>,
+    resize_permits: web::Data<tokio::sync::Semaphore>,
 ) {
     cfg.app_data(web::Data::new(image_count))
+        .app_data(resize_permits)
         .app_data(system_monitor)
         .app_data(rate_limiter)
         .app_data(usage)
@@ -409,6 +416,7 @@ async fn main() -> std::io::Result<()> {
     let system_monitor = web::Data::new(SystemMonitor::new());
     let rate_limiter = web::Data::new(RateLimitingMiddleware::new());
     let usage = web::Data::new(UsageMetrics::default());
+    let resize_permits = web::Data::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RESIZES));
 
     let image_count = count_images("./images");
 
@@ -422,13 +430,14 @@ async fn main() -> std::io::Result<()> {
 
     let app_usage = usage.clone();
     let site = HttpServer::new(move || {
-        let (monitor, limiter, usage) = (
+        let (monitor, limiter, usage, permits) = (
             system_monitor.clone(),
             rate_limiter.clone(),
             app_usage.clone(),
+            resize_permits.clone(),
         );
         App::new()
-            .configure(move |cfg| configure_app(cfg, image_count, monitor, limiter, usage))
+            .configure(move |cfg| configure_app(cfg, image_count, monitor, limiter, usage, permits))
             .wrap(Logger::default()) // Wrap the app with the logger middleware
             .wrap(security_headers())
     })
