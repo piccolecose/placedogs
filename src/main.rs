@@ -239,7 +239,7 @@ async fn resize_image(
     // Read and process the image
     match tokio_fs::read(&image_path).await {
         Ok(image_data) => {
-            // Use rayon to process the image in a separate thread pool
+            // Resize on the blocking thread pool
             match web::block(move || {
                 let img = image::load_from_memory(&image_data)
                     .map_err(|e| format!("Failed to load image: {}", e))?;
