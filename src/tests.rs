@@ -40,13 +40,14 @@ async fn fresh_and_cached_images_have_matching_content_types() {
         })
         .expect("a free cache directory for the test");
     let height = 2;
-    let cache_path = cache.0.join(height.to_string());
+    let cache_path = cache.0.join(format!("{height}.jpg"));
     let usage = web::Data::new(UsageMetrics::default());
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(1u32))
             .app_data(web::Data::new(RateLimitingMiddleware::new()))
             .app_data(usage.clone())
+            .app_data(web::Data::new(tokio::sync::Semaphore::new(4)))
             .service(resize_image),
     )
     .await;
@@ -60,10 +61,10 @@ async fn fresh_and_cached_images_have_matching_content_types() {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "image/png"
+            "image/jpeg"
         );
         let body = test::read_body(response).await;
-        assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(body.starts_with(b"\xff\xd8\xff"));
         let decoded = image::load_from_memory(&body).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (width, height));
 
@@ -101,6 +102,7 @@ macro_rules! resize_app {
                 .app_data(web::Data::new($count as u32))
                 .app_data(web::Data::new($limiter))
                 .app_data(web::Data::new(test_usage()))
+                .app_data(web::Data::new(tokio::sync::Semaphore::new(4)))
                 .service(resize_image),
         )
         .await
@@ -349,6 +351,7 @@ async fn configured_app_serves_routes_with_security_headers() {
                     web::Data::new(SystemMonitor::new()),
                     web::Data::new(RateLimitingMiddleware::new()),
                     web::Data::new(test_usage()),
+                    web::Data::new(tokio::sync::Semaphore::new(4)),
                 )
             })
             .wrap(security_headers()),
@@ -396,4 +399,30 @@ async fn store_cached_leaves_only_the_finished_file() {
     assert_eq!(fs::read(&target).unwrap(), b"png");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[actix_web::test]
+async fn resize_waits_for_a_free_permit() {
+    let permits = web::Data::new(tokio::sync::Semaphore::new(1));
+    let held = permits.clone().into_inner().acquire_owned().await.unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(1u32))
+            .app_data(web::Data::new(RateLimitingMiddleware::new()))
+            .app_data(web::Data::new(test_usage()))
+            .app_data(permits.clone())
+            .service(resize_image),
+    )
+    .await;
+    let uri = "/7/1999";
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(4),
+        test::call_service(&app, test::TestRequest::get().uri(uri).to_request()),
+    )
+    .await;
+    assert!(blocked.is_err());
+    drop(held);
+    let response = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = fs::remove_file(".cache/1/7/1999.jpg");
 }
