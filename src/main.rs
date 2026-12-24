@@ -415,16 +415,24 @@ async fn resize_image(
             .await
             {
                 Ok(Ok(buf)) => {
+                    let body = Bytes::from(buf);
                     // Create cache directory structure if it doesn't exist
                     let cache_dir = format!("./.cache/{}/{}", random_num, width);
                     if let Err(e) = tokio_fs::create_dir_all(&cache_dir).await {
                         request_log_info
                             .log_error("Failed to create cache directory", &e.to_string());
                     } else {
-                        let buf_clone = buf.clone(); // Clone the buffer for caching
                         let cache_path_clone = cache_path.clone();
+                        let cached_body = body.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = tokio_fs::write(&cache_path_clone, &buf_clone).await {
+                            if let Err(e) = store_cached(
+                                &cache_path_clone,
+                                &cached_body,
+                                &CACHE_BYTES,
+                                MAX_CACHE_BYTES,
+                            )
+                            .await
+                            {
                                 log::error!(
                                     "Failed to write cache file {}: {}",
                                     cache_path_clone,
@@ -443,9 +451,7 @@ async fn resize_image(
 
                     usage.record(request_log_info.referer_domain.as_deref(), false, elapsed);
 
-                    HttpResponse::Ok()
-                        .content_type("image/png")
-                        .body(Bytes::from(buf))
+                    HttpResponse::Ok().content_type("image/png").body(body)
                 }
                 Ok(Err(e)) => {
                     request_log_info.log_error("Failed to process image", &e.to_string());
@@ -480,6 +486,50 @@ async fn health_check(req: HttpRequest, monitor: web::Data<SystemMonitor>) -> im
     request_log_info.log_request("Health check response");
 
     HttpResponse::build(status).json(health_data)
+}
+
+// ponytail: 1 GiB ceiling on cached bytes, counted since startup; a duplicate
+// concurrent miss counts twice. Add eviction if the cache should rotate.
+const MAX_CACHE_BYTES: u64 = 1 << 30;
+static CACHE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+// Writes to a temporary file in the same directory, then renames it, so a
+// reader sees the whole file or none of it.
+async fn store_cached(
+    path: &str,
+    data: &[u8],
+    used: &AtomicU64,
+    max: u64,
+) -> std::io::Result<bool> {
+    let size = data.len() as u64;
+    if used.fetch_add(size, Ordering::Relaxed) + size > max {
+        used.fetch_sub(size, Ordering::Relaxed);
+        return Ok(false);
+    }
+    let temp_path = format!("{}.{}.tmp", path, rand::random::<u64>());
+    let stored = match tokio_fs::write(&temp_path, data).await {
+        Ok(()) => tokio_fs::rename(&temp_path, path).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = stored {
+        used.fetch_sub(size, Ordering::Relaxed);
+        let _ = tokio_fs::remove_file(&temp_path).await;
+        return Err(e);
+    }
+    Ok(true)
+}
+
+fn directory_bytes(dir: &std::path::Path) -> u64 {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => directory_bytes(&entry.path()),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 // Count the number of JPEG files in the images directory
@@ -529,6 +579,8 @@ async fn main() -> std::io::Result<()> {
     if fs::create_dir_all("./.cache").is_err() {
         log::error!("Warning: Failed to create cache directory");
     }
+
+    CACHE_BYTES.store(directory_bytes("./.cache".as_ref()), Ordering::Relaxed);
 
     let addr = "0.0.0.0:8033";
     let system_monitor = web::Data::new(SystemMonitor::new());
