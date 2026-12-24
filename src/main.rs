@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests;
-use image::{imageops::FilterType, ImageFormat};
+use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
 
 use actix_files::Files;
 use actix_web::{
@@ -23,6 +23,8 @@ use sysinfo::System;
 use tokio::fs as tokio_fs;
 use tokio::sync::Mutex;
 use url::Url;
+
+const JPEG_QUALITY: u8 = 80;
 
 // Rate limiter configuration
 const REQUESTS_PER_SECOND: u32 = 100;
@@ -225,7 +227,7 @@ async fn resize_image(
 
     // Get a random image from the images directory
     let random_num = (rand::random::<u32>() % **image_count) + 1;
-    let cache_path = format!("./.cache/{}/{}/{}", random_num, width, height);
+    let cache_path = format!("./.cache/{}/{}/{}.jpg", random_num, width, height);
     let image_path = format!("./images/{}.jpeg", random_num);
 
     // Check if cached version exists
@@ -235,7 +237,7 @@ async fn resize_image(
         usage.record(referer_domain.as_deref(), true, elapsed);
 
         return HttpResponse::Ok()
-            .content_type("image/png")
+            .content_type("image/jpeg")
             .body(Bytes::from(cached_data));
     }
 
@@ -248,11 +250,14 @@ async fn resize_image(
             match web::block(move || {
                 let img = image::load_from_memory(&image_data)
                     .map_err(|e| format!("Failed to load image: {}", e))?;
-                let mut buf = std::io::Cursor::new(Vec::new());
-                img.resize_exact(width, height, FilterType::Triangle)
-                    .write_to(&mut buf, ImageFormat::Png)
+                let mut buf = Vec::new();
+                JpegEncoder::new_with_quality(&mut buf, JPEG_QUALITY)
+                    .encode_image(
+                        &img.resize_exact(width, height, FilterType::Triangle)
+                            .to_rgb8(),
+                    )
                     .map_err(|e| format!("Failed to encode image: {}", e))?;
-                Ok::<Vec<u8>, String>(buf.into_inner())
+                Ok::<Vec<u8>, String>(buf)
             })
             .await
             {
@@ -287,7 +292,7 @@ async fn resize_image(
 
                     usage.record(referer_domain.as_deref(), false, elapsed);
 
-                    HttpResponse::Ok().content_type("image/png").body(body)
+                    HttpResponse::Ok().content_type("image/jpeg").body(body)
                 }
                 Ok(Err(e)) => {
                     log::error!("Failed to process image: {}", e);
