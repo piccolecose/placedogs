@@ -3,8 +3,8 @@
 
 ## Usage
 
-Resized images are returned as PNG files with `Content-Type: image/png`.
+Resized images are returned as JPEG files (quality 80) with `Content-Type: image/jpeg`.
 
 ```bash
-curl http://localhost:8033/300/300 -o image.png
+curl http://localhost:8033/300/300 -o image.jpg
 ```
