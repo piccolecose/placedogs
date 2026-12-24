@@ -103,162 +103,9 @@ async fn serve_metrics(usage: web::Data<UsageMetrics>) -> impl Responder {
         .body(usage.render())
 }
 
-// Enhanced request logging structure
-#[derive(Debug)]
-struct RequestLogInfo {
-    ip: String,
-    user_agent: String,
-    referer: Option<String>,
-    referer_domain: Option<String>,
-    accept_language: Option<String>,
-    x_forwarded_for: Option<String>,
-    x_real_ip: Option<String>,
-    cf_connecting_ip: Option<String>, // Cloudflare
-    method: String,
-    uri: String,
-    timestamp: String,
-}
-
-impl RequestLogInfo {
-    fn from_request(req: &HttpRequest) -> Self {
-        let connection_info = req.connection_info();
-        let headers = req.headers();
-
-        // Extract IP with fallback chain
-        let ip = connection_info
-            .realip_remote_addr()
-            .or_else(|| headers.get("X-Real-IP").and_then(|v| v.to_str().ok()))
-            .or_else(|| {
-                headers
-                    .get("CF-Connecting-IP")
-                    .and_then(|v| v.to_str().ok())
-            })
-            .or_else(|| {
-                headers
-                    .get("X-Forwarded-For")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.split(',').next().unwrap_or("unknown"))
-            })
-            .unwrap_or("unknown")
-            .to_string();
-
-        // Extract referer and domain
-        let referer = headers
-            .get("Referer")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-
-        let referer_domain = if let Some(ref r) = referer {
-            if let Ok(parsed_url) = Url::parse(r) {
-                parsed_url.host_str().map(|host| host.to_string())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        RequestLogInfo {
-            ip,
-            user_agent: headers
-                .get("User-Agent")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("unknown")
-                .to_string(),
-            referer,
-            referer_domain,
-            accept_language: headers
-                .get("Accept-Language")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string()),
-            x_forwarded_for: headers
-                .get("X-Forwarded-For")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string()),
-            x_real_ip: headers
-                .get("X-Real-IP")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string()),
-            cf_connecting_ip: headers
-                .get("CF-Connecting-IP")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string()),
-            method: req.method().to_string(),
-            uri: req.uri().to_string(),
-            timestamp: Utc::now().to_rfc3339(),
-        }
-    }
-
-    fn log_request(&self, additional_info: &str) {
-        let referer_info = self
-            .referer_domain
-            .as_ref()
-            .map(|d| format!(", Referer: {}", d))
-            .unwrap_or_default();
-
-        let language_info = self
-            .accept_language
-            .as_ref()
-            .map(|l| format!(", Lang: {}", l.split(',').next().unwrap_or("unknown")))
-            .unwrap_or_default();
-
-        log::info!(
-            "REQUEST [{}] {} {} from IP: {}{}{}{}",
-            self.timestamp,
-            self.method,
-            self.uri,
-            self.ip,
-            referer_info,
-            language_info,
-            additional_info
-        );
-
-        // Log detailed referer information if available
-        if let Some(ref referer) = self.referer {
-            log::debug!(
-                "REFERER_DETAILS IP: {}, Full Referer: {}, Domain: {}",
-                self.ip,
-                referer,
-                self.referer_domain.as_deref().unwrap_or("unknown")
-            );
-        }
-
-        // Log proxy/forwarding headers for debugging
-        if self.x_forwarded_for.is_some()
-            || self.x_real_ip.is_some()
-            || self.cf_connecting_ip.is_some()
-        {
-            log::debug!(
-                "PROXY_HEADERS IP: {}, X-Forwarded-For: {:?}, X-Real-IP: {:?}, CF-Connecting-IP: {:?}",
-                self.ip,
-                self.x_forwarded_for,
-                self.x_real_ip,
-                self.cf_connecting_ip
-            );
-        }
-    }
-
-    fn log_rate_limit(&self) {
-        log::warn!(
-            "RATE_LIMIT [{}] Too Many Requests from IP: {}, UA: {}, Referer: {}",
-            self.timestamp,
-            self.ip,
-            self.user_agent,
-            self.referer_domain.as_deref().unwrap_or("unknown")
-        );
-    }
-
-    fn log_error(&self, error_type: &str, details: &str) {
-        log::error!(
-            "ERROR [{}] {} from IP: {}, UA: {}, Referer: {}, Details: {}",
-            self.timestamp,
-            error_type,
-            self.ip,
-            self.user_agent,
-            self.referer_domain.as_deref().unwrap_or("unknown"),
-            details
-        );
-    }
+fn referer_domain(req: &HttpRequest) -> Option<String> {
+    let referer = req.headers().get("Referer")?.to_str().ok()?;
+    Url::parse(referer).ok()?.host_str().map(str::to_string)
 }
 
 // CodeQL alert #2 flagged CSP/frame protection disabled on the old
@@ -346,12 +193,11 @@ async fn resize_image(
     rate_limiter: web::Data<RateLimitingMiddleware>,
     usage: web::Data<UsageMetrics>,
 ) -> impl Responder {
-    let request_log_info = RequestLogInfo::from_request(&req);
-    request_log_info.log_request("Initial request");
+    let referer_domain = referer_domain(&req);
 
     // Apply rate limiting
     if rate_limiter.limiter.check().is_err() {
-        request_log_info.log_rate_limit();
+        log::warn!("Rate limit exceeded");
         return HttpResponse::TooManyRequests().json(serde_json::json!({
             "error": "Too many requests",
             "retry_after": "1 second"
@@ -363,7 +209,7 @@ async fn resize_image(
 
     // Validate image dimensions
     if width == 0 || height == 0 || width > 3000 || height > 3000 {
-        request_log_info.log_error("Invalid image dimensions", &format!("{}x{}", width, height));
+        log::error!("Invalid image dimensions: {}x{}", width, height);
         return HttpResponse::BadRequest().json(serde_json::json!({
             "error": "Invalid image dimensions",
             "message": "Width and height must be between 1 and 3000 pixels",
@@ -374,25 +220,16 @@ async fn resize_image(
         }));
     }
 
-    request_log_info.log_request("Image dimensions validated");
-
     // Get a random image from the images directory
     let random_num = (rand::random::<u32>() % **image_count) + 1;
     let cache_path = format!("./.cache/{}/{}/{}", random_num, width, height);
     let image_path = format!("./images/{}.jpeg", random_num);
 
-    request_log_info.log_request(&format!(
-        "Selected image {} from {} available images",
-        random_num, **image_count
-    ));
-
     // Check if cached version exists
     if let Ok(cached_data) = tokio_fs::read(&cache_path).await {
         let elapsed = start_time.elapsed();
-        let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
-        request_log_info.log_request(&format!("Serving cached image (took {:.2}ms)", elapsed_ms));
 
-        usage.record(request_log_info.referer_domain.as_deref(), true, elapsed);
+        usage.record(referer_domain.as_deref(), true, elapsed);
 
         return HttpResponse::Ok()
             .content_type("image/png")
@@ -419,8 +256,7 @@ async fn resize_image(
                     // Create cache directory structure if it doesn't exist
                     let cache_dir = format!("./.cache/{}/{}", random_num, width);
                     if let Err(e) = tokio_fs::create_dir_all(&cache_dir).await {
-                        request_log_info
-                            .log_error("Failed to create cache directory", &e.to_string());
+                        log::error!("Failed to create cache directory: {}", e);
                     } else {
                         let cache_path_clone = cache_path.clone();
                         let cached_body = body.clone();
@@ -443,47 +279,36 @@ async fn resize_image(
                     }
 
                     let elapsed = start_time.elapsed();
-                    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
-                    request_log_info.log_request(&format!(
-                        "Successfully served fresh image (took {:.2}ms)",
-                        elapsed_ms
-                    ));
 
-                    usage.record(request_log_info.referer_domain.as_deref(), false, elapsed);
+                    usage.record(referer_domain.as_deref(), false, elapsed);
 
                     HttpResponse::Ok().content_type("image/png").body(body)
                 }
                 Ok(Err(e)) => {
-                    request_log_info.log_error("Failed to process image", &e.to_string());
+                    log::error!("Failed to process image: {}", e);
                     HttpResponse::InternalServerError().body("Failed to process image")
                 }
                 Err(e) => {
-                    request_log_info
-                        .log_error("Thread pool/image processing panic", &e.to_string());
+                    log::error!("Thread pool/image processing panic: {}", e);
                     HttpResponse::InternalServerError().body("Failed to process image")
                 }
             }
         }
         Err(e) => {
-            request_log_info.log_error("Failed to read image file", &e.to_string());
+            log::error!("Failed to read image file: {}", e);
             HttpResponse::NotFound().body("Image not found")
         }
     }
 }
 
 #[get("/health")]
-async fn health_check(req: HttpRequest, monitor: web::Data<SystemMonitor>) -> impl Responder {
-    let request_log_info = RequestLogInfo::from_request(&req);
-    request_log_info.log_request("Health check request");
-
+async fn health_check(monitor: web::Data<SystemMonitor>) -> impl Responder {
     let health_data = monitor.get_health_metrics().await;
     let status = if health_data["status"] == "healthy" {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-
-    request_log_info.log_request("Health check response");
 
     HttpResponse::build(status).json(health_data)
 }
@@ -571,9 +396,7 @@ fn configure_app(
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    // Initialize logger with debug level
-    std::env::set_var("RUST_LOG", "debug");
-    env_logger::init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     // Create cache directory if it doesn't exist
     if fs::create_dir_all("./.cache").is_err() {
