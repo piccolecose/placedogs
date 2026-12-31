@@ -165,6 +165,7 @@ async fn resize_returns_429_when_rate_limit_exhausted() {
         limiter: Arc::new(RateLimiter::direct(Quota::per_hour(
             NonZeroU32::new(1).unwrap(),
         ))),
+        ..RateLimitingMiddleware::new()
     };
     let app = resize_app!(1, limiter);
     let first = test::call_service(&app, test::TestRequest::get().uri("/0/0").to_request()).await;
@@ -174,6 +175,51 @@ async fn resize_returns_429_when_rate_limit_exhausted() {
     let body: serde_json::Value = test::read_body_json(second).await;
     assert_eq!(body["error"], "Too many requests");
     assert_eq!(body["retry_after"], "1 second");
+}
+
+fn request_from(address: &str) -> test::TestRequest {
+    test::TestRequest::get()
+        .uri("/0/0")
+        .insert_header(("CF-Connecting-IP", address))
+}
+
+#[actix_web::test]
+async fn one_address_runs_out_without_using_up_the_shared_limit() {
+    let app = resize_app!(1, RateLimitingMiddleware::new());
+    let mut refused = 0;
+    // Twice the shared limit, so it would run out if refusals counted.
+    for _ in 0..REQUESTS_PER_SECOND * 2 {
+        let response = test::call_service(&app, request_from("203.0.113.7").to_request()).await;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(response.headers().get("Retry-After").unwrap(), "1");
+            refused += 1;
+        }
+    }
+    assert!(refused > 0);
+
+    let other = test::call_service(&app, request_from("198.51.100.1").to_request()).await;
+    assert_eq!(other.status(), StatusCode::BAD_REQUEST);
+}
+
+#[actix_web::test]
+async fn an_ipv6_network_counts_as_one_address() {
+    let address = |value| client_address(&request_from(value).to_http_request());
+    assert_eq!(address("2001:db8::1"), address("2001:db8::ffff:2"));
+    assert_ne!(address("2001:db8::1"), address("2001:db8:0:1::1"));
+    assert_ne!(address("203.0.113.7"), address("203.0.113.8"));
+}
+
+#[actix_web::test]
+async fn idle_addresses_are_forgotten() {
+    let limiter = RateLimitingMiddleware {
+        by_address: RateLimiter::keyed(Quota::per_second(NonZeroU32::new(1000).unwrap())),
+        ..RateLimitingMiddleware::new()
+    };
+    assert!(limiter.allows(&request_from("203.0.113.7").to_http_request()));
+    assert_eq!(limiter.by_address.len(), 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    limiter.forget_idle_addresses();
+    assert_eq!(limiter.by_address.len(), 0);
 }
 
 #[actix_web::test]

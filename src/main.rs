@@ -11,9 +11,10 @@ use actix_web::{
 };
 use bytes::Bytes;
 use chrono::Utc;
-use governor::{Quota, RateLimiter};
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use std::collections::HashMap;
 use std::fs;
+use std::net::{IpAddr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,6 +29,10 @@ const JPEG_QUALITY: u8 = 80;
 
 // Rate limiter configuration
 const REQUESTS_PER_SECOND: u32 = 100;
+// One address gets a small share of that. The burst lets a page full of
+// placeholder images load at once.
+const REQUESTS_PER_SECOND_PER_ADDRESS: u32 = 10;
+const BURST_PER_ADDRESS: u32 = 50;
 // A 3000x3000 resize holds tens of megabytes; this bounds concurrent resizes.
 const MAX_CONCURRENT_RESIZES: usize = 4;
 const MEMORY_THRESHOLD_PERCENT: f32 = 90.0; // Memory usage threshold
@@ -138,14 +143,49 @@ struct RateLimitingMiddleware {
             governor::clock::DefaultClock,
         >,
     >,
+    by_address: DefaultKeyedRateLimiter<Option<IpAddr>>,
 }
 
 impl RateLimitingMiddleware {
     fn new() -> Self {
         let quota = Quota::per_second(NonZeroU32::new(REQUESTS_PER_SECOND).unwrap());
         let limiter = Arc::new(RateLimiter::direct(quota));
-        RateLimitingMiddleware { limiter }
+        let by_address = RateLimiter::keyed(
+            Quota::per_second(NonZeroU32::new(REQUESTS_PER_SECOND_PER_ADDRESS).unwrap())
+                .allow_burst(NonZeroU32::new(BURST_PER_ADDRESS).unwrap()),
+        );
+        RateLimitingMiddleware {
+            limiter,
+            by_address,
+        }
     }
+
+    // The address goes first, so requests refused there leave the shared
+    // limit alone and one visitor cannot use it up for everyone.
+    fn allows(&self, req: &HttpRequest) -> bool {
+        self.by_address.check_key(&client_address(req)).is_ok() && self.limiter.check().is_ok()
+    }
+
+    // Drops addresses that have gone quiet, or the map would only ever grow.
+    fn forget_idle_addresses(&self) {
+        self.by_address.retain_recent();
+        self.by_address.shrink_to_fit();
+    }
+}
+
+// Cloudflare overwrites CF-Connecting-IP, and only its tunnel can reach this
+// server. An IPv6 visitor owns a whole /64, so that counts as one address.
+fn client_address(req: &HttpRequest) -> Option<IpAddr> {
+    let address = req
+        .headers()
+        .get("CF-Connecting-IP")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .or_else(|| req.peer_addr().map(|peer| peer.ip()))?;
+    Some(match address {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64)),
+        v4 => v4,
+    })
 }
 
 // System monitoring struct
@@ -201,12 +241,14 @@ async fn resize_image(
     let referer_domain = referer_domain(&req);
 
     // Apply rate limiting
-    if rate_limiter.limiter.check().is_err() {
+    if !rate_limiter.allows(&req) {
         log::warn!("Rate limit exceeded");
-        return HttpResponse::TooManyRequests().json(serde_json::json!({
-            "error": "Too many requests",
-            "retry_after": "1 second"
-        }));
+        return HttpResponse::TooManyRequests()
+            .insert_header(("Retry-After", "1"))
+            .json(serde_json::json!({
+                "error": "Too many requests",
+                "retry_after": "1 second"
+            }));
     }
 
     let start_time = Instant::now();
@@ -420,6 +462,14 @@ async fn main() -> std::io::Result<()> {
     let addr = "0.0.0.0:8033";
     let system_monitor = web::Data::new(SystemMonitor::new());
     let rate_limiter = web::Data::new(RateLimitingMiddleware::new());
+    let idle_limiter = rate_limiter.clone();
+    actix_web::rt::spawn(async move {
+        let mut every_minute = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            every_minute.tick().await;
+            idle_limiter.forget_idle_addresses();
+        }
+    });
     let usage = web::Data::new(UsageMetrics::default());
     let resize_permits = web::Data::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RESIZES));
 
